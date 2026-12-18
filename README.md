@@ -1,34 +1,31 @@
-# LexCite — grounded Q&A over a legal corpus
+# LexCite
 
-A small Q&A HTTP API over a fixed corpus of legal-style documents — Python,
-FastAPI, **LangGraph**, and **Pinecone**. Every claim in an answer must cite a
-retrieved chunk; the system refuses to guess.
+**When should a retrieval system decline to answer?** LexCite is a FastAPI service for asking questions about a small collection of legal-style documents. It uses LangGraph to evaluate the passages retrieved from Pinecone, retry a search and return either a cited answer or an explicit refusal.
 
-**Repository:** https://github.com/saketh1125/LexCite.git
-**Demo Video:** https://drive.google.com/file/d/1DmrLOcMtBIYu6WkWpU44OXJ2TcB_I2UL/view?usp=drive_link
+## Inspect an answer
 
+The [14 recorded cases](eval/eval_results.json) contain **11 answers with citations and 3 abstentions**. In case 10 the question asks whether arbitration is required. The retrieved text discusses mediation. LexCite declines to answer rather than treating the two terms as interchangeable.
 
----
+[Question set](eval/test_cases.json) · [Routing code](src/graph/build_graph.py) · [Graph tests](tests/test_graph.py) · [Demo video](https://drive.google.com/file/d/1DmrLOcMtBIYu6WkWpU44OXJ2TcB_I2UL/view?usp=drive_link)
 
-## The LangGraph flow (the core of the system)
+## Test the decision without API keys
 
-Every `/ask` request runs this graph (`src/graph/build_graph.py`). Reviewers:
-this is the piece the scoring rubric looks at.
+In a fresh Python environment, run the tests from the repository root. They use test doubles for retrieval and generation. The four cases exercise routing, a cited answer, retry exhaustion and a fabricated citation index.
 
+```sh
+python -m pip install -r requirements.txt pytest
+python -m pytest -q tests/test_graph.py
 ```
-START
-  │
-  ▼
-retrieve ───────────────► grade_chunks
-  ▲                             │
-  │        (grade == "bad"      │ (grade == "good")
-  │         and attempt <       ▼
-  │         max_attempts)  generate_answer ───► END
-  │                             │
-  │                             │ (grade == "bad", attempts exhausted)
-  └──────── rewrite_query       ▼
-         ┌──────────────── cannot_answer ───► END
-         └──► retrieve (loop back)
+
+## How the graph works
+
+```mermaid
+flowchart LR
+  A[Retrieve passages] --> B{Enough evidence?}
+  B -->|Yes| C[Generate and check citation indices]
+  B -->|Retry| D[Rewrite query]
+  D --> A
+  B -->|Budget spent| E[Abstain]
 ```
 
 | Node | What it does | Sets in state |
@@ -39,7 +36,7 @@ retrieve ───────────────► grade_chunks
 | `generate_answer` | LLM answers from chunks only and ends with a `CITED: n, m` line; **code** builds the citation list by cross-referencing against `retrieved_chunks` — model-fabricated ids are dropped and logged, never echoed | `answer`, `citations`, `trace` |
 | `cannot_answer` | Deterministic, no LLM: fixed refusal + empty citations | `answer`, `citations`, `trace` |
 
-**Loop safety — by construction, not by prompt:** `route_after_grade` is the
+**Retry limit.** `route_after_grade` is the
 only way flow leaves `grade_chunks`; `rewrite_query` always routes back to
 `retrieve`. The maximum number of retrieval passes per request is therefore
 `max_attempts + 1` (state counter, default 2). A `recursion_limit` is set at
@@ -59,7 +56,7 @@ Full detail, prompts, and wiring: `docs/langgraph.md`, `PROMPTS.md`.
   LLM output.
 - **Idempotent ingestion**: deterministic chunk IDs (SHA-256 of
   `source_file::chunk_index`) make re-running the ingest script safe.
-- **Free NVIDIA NIM**: chat (`meta/muse-glimmer-30b`) and embeddings
+- **NVIDIA NIM**: chat (`meta/muse-glimmer-30b`) and embeddings
   (`nvidia/llama-nemotron-embed-1b-v2`) share one key, throttled to
   `NIM_RPM_LIMIT` (default 40) by a token-bucket rate limiter.
 
@@ -103,15 +100,13 @@ response.
 
 ## Evaluation results (self-test)
 
-`eval/test_cases.json` holds **14 questions** (multi-source, multi-hop, and one
-deliberately out-of-corpus) — **all pass**, with a written note per case.
-Raw run output: `eval/eval_results.json`. Rerun any time:
+The [recorded run](eval/eval_results.json) pairs answers with source excerpts. To rerun it against the local server after setup, use the evaluation script.
 
 ```bash
 .venv/bin/python eval/run_eval.py          # server must be running
 ```
 
-Summary of the three refusal cases (all *correct* grounding behavior):
+The three abstentions turn on different gaps in the evidence.
 
 | # | Question | Outcome |
 |---|---|---|
@@ -137,7 +132,7 @@ headings were detached from their bodies.
   `upsert` overwrites by ID. Verified: running the CLI twice back-to-back
   stays at **17 vectors** (no duplicates). Use `--reset` only when the corpus
   itself changed shape — it deletes the namespace first.
-- **Verified with real Pinecone**: the ingest CLI reports the vector count
+- **Pinecone check.** the ingest CLI reports the vector count
   fetched from Pinecone's own `describe_index_stats`, not a local counter
   (7 files → 17 chunks → 17 vectors).
 
@@ -184,6 +179,3 @@ API_CONTRACT.md          # request/response schemas
   chat and embeddings share the same 40 RPM bucket.
 - The corpus (`gen_ai_takehome_sample_corpus/`) is the provided fictional
   sample — legal-style documents, all names and facts made up.
-
-
-
